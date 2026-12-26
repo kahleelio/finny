@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 "bufio"
@@ -208,29 +208,18 @@ wavPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_in_%d.wav", time.Now()
 defer os.Remove(wavPath)
 writeWav16k(wavPath, pcm)
 
-if whisperExe == "" {
-log.Println("whisper-cli.exe not found")
-return ""
-}
-cmd := exec.Command(whisperExe, "-m", whisperModel, "-f", wavPath, "--no-timestamps", "-nt")
+uvxPath := filepath.Join("tools", "uvx.exe")
+sttScript := filepath.Join("tools", "stt.py")
+cmd := exec.Command(uvxPath, "--from", "faster-whisper", "python", sttScript, wavPath)
 out, err := cmd.CombinedOutput()
 if err != nil {
-log.Printf("Whisper error: %v | %s", err, string(out))
+log.Printf("STT error: %v | %s", err, string(out))
 return ""
 }
-
-var clean []string
-for _, l := range strings.Split(string(out), "\n") {
-t := strings.TrimSpace(l)
-if t != "" && !strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "(") {
-clean = append(clean, t)
-}
-}
-txt := strings.Join(clean, " ")
+txt := strings.TrimSpace(string(out))
 log.Printf("Whisper heard: %q", txt)
 return txt
 }
-
 func speak(ctx context.Context, conn net.Conn, text string) {
 if ctx.Err() != nil {
 return
