@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 "bufio"
@@ -60,6 +60,10 @@ if _, err := os.Stat(serverExe); err == nil {
 cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "2048")
 if err := cmd.Start(); err == nil {
 log.Println("Started persistent llama-server on 127.0.0.1:8081")
+audioCmd := exec.Command(filepath.Join("tools", "uvx.exe"), "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
+if err := audioCmd.Start(); err == nil {
+log.Println("Started persistent Audio Server (Whisper + Emma TTS) on 127.0.0.1:8085")
+}
 }
 }
 
@@ -91,7 +95,7 @@ log.Println("==> New call connected! Starting fresh chat session.")
 messages := []Msg{
 {
 Role:    "system",
-Content: "You are Finny, a friendly, natural-sounding phone receptionist for Kahleel's personal Jellyfin server. Always start your reply by naturally repeating back or summarizing what the caller just said so they know you understood (for example: 'Got it, so you want to know if...' or 'Okay, you're asking about...'), then give a helpful 1-2 sentence spoken reply. If they want a human, representative, or Kahleel, include [TRANSFER]. If they ask if Jellyfin is online, down, or working, include [CHECK_SERVER].",
+Content: "You are Finny, Kahleel's sharp, friendly phone receptionist for his Jellyfin media server. Rules: 1) Sound like a real human on a phone call—casual, direct, zero corporate filler or robotic fluff. 2) Briefly confirm what the caller just asked in 4-6 words, then answer in 1 short sentence. 3) If they ask if Jellyfin is working or down, include [CHECK_SERVER]. 4) If they want Kahleel or a real person, include [TRANSFER].",
 },
 }
 
@@ -210,52 +214,38 @@ preRoll = preRoll[1:]
 }
 }
 func transcribeWhisper(pcm []byte) string {
-wavPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_in_%d.wav", time.Now().UnixNano()))
-defer os.Remove(wavPath)
-writeWav16k(wavPath, pcm)
-
-uvxPath := filepath.Join("tools", "uvx.exe")
-sttScript := filepath.Join("tools", "stt.py")
-cmd := exec.Command(uvxPath, "--from", "faster-whisper", "python", sttScript, wavPath)
-out, err := cmd.Output()
+client := &http.Client{Timeout: 8 * time.Second}
+url := "http://" + "127.0.0.1:8085/stt"
+resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(pcm))
 if err != nil {
-log.Printf("STT error: %v", err)
+log.Printf("STT HTTP error: %v", err)
 return ""
 }
-txt := strings.TrimSpace(string(out))
+defer resp.Body.Close()
+b, _ := io.ReadAll(resp.Body)
+txt := strings.TrimSpace(string(b))
 log.Printf("Whisper heard: %q", txt)
 return txt
 }
 
 func speak(ctx context.Context, conn net.Conn, text string) {
-if ctx.Err() != nil {
+if ctx.Err() != nil || strings.TrimSpace(text) == "" {
 return
 }
-mp3Path := filepath.Join(os.TempDir(), fmt.Sprintf("finny_out_%d.mp3", time.Now().UnixNano()))
-rawPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_out_%d.raw", time.Now().UnixNano()))
-defer os.Remove(mp3Path)
-defer os.Remove(rawPath)
-
-uvxPath := filepath.Join("tools", "uvx.exe")
-ffPath := filepath.Join("tools", "ffmpeg.exe")
-
-ttsCmd := exec.CommandContext(ctx, uvxPath, "--from", "edge-tts", "edge-tts", "--voice", "en-US-EmmaMultilingualNeural", "--rate=+4%", "--text", text, "--write-media", mp3Path)
-if out, err := ttsCmd.CombinedOutput(); err == nil {
-ffCmd := exec.CommandContext(ctx, ffPath, "-y", "-i", mp3Path, "-af", "highpass=f=200,lowpass=f=3400,aresample=8000:resampler=soxr", "-ac", "1", "-f", "s16le", rawPath)
-if ffOut, err := ffCmd.CombinedOutput(); err == nil {
-if pcm8k, err := os.ReadFile(rawPath); err == nil && len(pcm8k) >= 320 {
+client := &http.Client{Timeout: 8 * time.Second}
+url := "http://" + "127.0.0.1:8085/tts"
+req, _ := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(text))
+resp, err := client.Do(req)
+if err != nil {
+log.Printf("TTS HTTP error: %v", err)
+return
+}
+defer resp.Body.Close()
+pcm8k, err := io.ReadAll(resp.Body)
+if err == nil && len(pcm8k) >= 320 {
 streamPCM8k(ctx, conn, pcm8k)
-return
-}
-} else {
-log.Printf("FFmpeg error: %v | %s", err, string(ffOut))
-}
-} else {
-log.Printf("edge-tts error: %v | %s", err, string(out))
 }
 }
-
-// Deadline-paced 20ms streaming eliminates Windows timer drift & audio choppiness
 func streamPCM8k(ctx context.Context, conn net.Conn, pcm8k []byte) {
 nextTick := time.Now()
 for i := 0; i+320 <= len(pcm8k); i += 320 {
