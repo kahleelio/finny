@@ -57,7 +57,7 @@ fallbackHoldPCM = generateHoldChordPCM(20)
 
 serverExe := filepath.Join("engine", "llama-server.exe")
 if _, err := os.Stat(serverExe); err == nil {
-cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "2048")
+cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "1024", "-t", "4")
 if err := cmd.Start(); err == nil {
 log.Println("Started persistent llama-server on 127.0.0.1:8081")
 audioCmd := exec.Command(filepath.Join("tools", "uvx.exe"), "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
@@ -95,7 +95,7 @@ log.Println("==> New call connected! Starting fresh chat session.")
 messages := []Msg{
 {
 Role:    "system",
-Content: "You are Finny, Kahleel's sharp, friendly phone receptionist for his Jellyfin media server. Rules: 1) Sound like a real human on a phone call—casual, direct, zero corporate filler or robotic fluff. 2) Briefly confirm what the caller just asked in 4-6 words, then answer in 1 short sentence. 3) If they ask if Jellyfin is working or down, include [CHECK_SERVER]. 4) If they want Kahleel or a real person, include [TRANSFER].",
+Content: "You are Finny, Kahleel's sharp, friendly phone receptionist for his Jellyfin media server. Rules: 1) Sound like a real human on a phone callâ€”casual, direct, zero corporate filler or robotic fluff. 2) Briefly confirm what the caller just asked in 4-6 words, then answer in 1 short sentence. 3) If they ask if Jellyfin is working or down, include [CHECK_SERVER]. 4) If they want Kahleel or a real person, include [TRANSFER].",
 },
 }
 
@@ -160,7 +160,7 @@ speechBuf.Write(chunk)
 } else if speaking {
 speechBuf.Write(chunk)
 silenceFrames++
-if silenceFrames > 58 { // ~1.15s pause ensures full sentence capture
+if silenceFrames > 28 { // ~1.15s pause ensures full sentence capture
 speaking = false
 silenceFrames = 0
 audio := append([]byte(nil), speechBuf.Bytes()...)
