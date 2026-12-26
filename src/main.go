@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 "bufio"
@@ -60,7 +60,7 @@ fallbackHoldPCM = generateHoldChordPCM(20)
 
 serverExe := filepath.Join("engine", "llama-server.exe")
 if _, err := os.Stat(serverExe); err == nil {
-cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "1024", "-t", "4")
+cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "1024", "-t", "2")
 if err := cmd.Start(); err == nil {
 log.Println("Started fast 4-thread llama-server on 127.0.0.1:8081")
 }
@@ -304,8 +304,10 @@ if !sendAudioFrame(conn, pcm8k[i:i+320]) {
 return
 }
 nextTick = nextTick.Add(20 * time.Millisecond)
-if sleep := time.Until(nextTick); sleep > 0 {
+if sleep := time.Until(nextTick) - 2*time.Millisecond; sleep > 0 {
 time.Sleep(sleep)
+}
+for time.Now().Before(nextTick) {
 }
 }
 }
@@ -407,8 +409,10 @@ offset = 0
 sendAudioFrame(conn, typingPCM[offset:offset+320])
 offset += 320
 nextTick = nextTick.Add(20 * time.Millisecond)
-if sleep := time.Until(nextTick); sleep > 0 {
+if sleep := time.Until(nextTick) - 2*time.Millisecond; sleep > 0 {
 time.Sleep(sleep)
+}
+for time.Now().Before(nextTick) {
 }
 }
 }
@@ -434,8 +438,10 @@ return
 }
 offset += 320
 nextTick = nextTick.Add(20 * time.Millisecond)
-if sleep := time.Until(nextTick); sleep > 0 {
+if sleep := time.Until(nextTick) - 2*time.Millisecond; sleep > 0 {
 time.Sleep(sleep)
+}
+for time.Now().Before(nextTick) {
 }
 }
 }
