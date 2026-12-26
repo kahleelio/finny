@@ -66,13 +66,31 @@ log.Println("Started fast 4-thread llama-server on 127.0.0.1:8081")
 }
 }
 
-uvx := filepath.Join("tools", "uvx.exe")
-audioCmd := exec.Command(uvx, "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
+pyExe := filepath.Join("tools", "venv", "Scripts", "python.exe")
+if _, err := os.Stat(pyExe); err != nil {
+pyExe = filepath.Join("tools", "uvx.exe")
+}
+
+var audioCmd *exec.Cmd
+if strings.HasSuffix(pyExe, "python.exe") {
+audioCmd = exec.Command(pyExe, filepath.Join("tools", "audio_server.py"))
+} else {
+audioCmd = exec.Command(pyExe, "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
+}
+audioCmd.Stdout = f
+audioCmd.Stderr = f
 if err := audioCmd.Start(); err == nil {
 log.Println("Started Audio Server (Whisper small.en + Emma) on 127.0.0.1:8085")
 }
 
-mcpCmd := exec.Command(uvx, "python", filepath.Join("tools", "jellyfin_mcp.py"))
+var mcpCmd *exec.Cmd
+if strings.HasSuffix(pyExe, "python.exe") {
+mcpCmd = exec.Command(pyExe, filepath.Join("tools", "jellyfin_mcp.py"))
+} else {
+mcpCmd = exec.Command(pyExe, "python", filepath.Join("tools", "jellyfin_mcp.py"))
+}
+mcpCmd.Stdout = f
+mcpCmd.Stderr = f
 if err := mcpCmd.Start(); err == nil {
 log.Println("Started Jellyfin MCP Server on 127.0.0.1:8086")
 }
@@ -242,7 +260,6 @@ preRoll = preRoll[1:]
 }
 }
 }
-
 func transcribeWhisper(pcm []byte) string {
 client := &http.Client{Timeout: 8 * time.Second}
 url := "http://" + "127.0.0.1:8085/stt"
@@ -330,13 +347,13 @@ if s == -1 || e == -1 {
 return "get_server_status", ""
 }
 inner := reply[s+5 : s+e]
-Use code with caution.
 parts := strings.SplitN(inner, "|", 2)
 if len(parts) == 2 {
 return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 }
 return strings.TrimSpace(parts[0]), ""
 }
+
 func callJellyfinMCP(toolName, queryArg string) string {
 args := map[string]interface{}{}
 if queryArg != "" {
@@ -358,12 +375,13 @@ if err != nil {
 return "Sorry, I couldn't reach the Jellyfin MCP server right now."
 }
 defer resp.Body.Close()
+
 var rpcResp struct {
 Result struct {
 Content []struct {
-Text string json:"text"
-} json:"content"
-} json:"result"
+Text string `json:"text"`
+} `json:"content"`
+} `json:"result"`
 }
 if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err == nil && len(rpcResp.Result.Content) > 0 {
 out := rpcResp.Result.Content[0].Text
@@ -372,6 +390,7 @@ return out
 }
 return "Done checking Jellyfin."
 }
+
 func streamTypingUntilReady(ctx context.Context, conn net.Conn, respCh <-chan string) string {
 nextTick := time.Now()
 offset := 0
@@ -394,6 +413,7 @@ time.Sleep(sleep)
 }
 }
 }
+
 func playHoldMusic(ctx context.Context, conn net.Conn, duration time.Duration) {
 pcm := fallbackHoldPCM
 if custom, err := os.ReadFile("hold.raw"); err == nil && len(custom) > 3200 {
@@ -419,6 +439,7 @@ time.Sleep(sleep)
 }
 }
 }
+
 func sendAudioFrame(conn net.Conn, chunk []byte) bool {
 frame := make([]byte, 323)
 frame[0] = 0x10
@@ -427,25 +448,27 @@ copy(frame[3:], chunk)
 _, err := conn.Write(frame)
 return err == nil
 }
+
 func generateKeyboardPCM(seconds int) []byte {
 totalSamples := 8000 * seconds
-buf := make([]byte, totalSamples2)
+buf := make([]byte, totalSamples*2)
 r := rand.New(rand.NewSource(42))
 pos := 400
 for pos < totalSamples-200 {
 for i := 0; i < 140 && pos+i < totalSamples; i++ {
 env := math.Exp(-float64(i) / 28.0)
-noise := (r.Float64()2 - 1) * 1400 * env
-thock := math.Sin(2math.Pi320*float64(i)/8000.0) * 900 * env
+noise := (r.Float64()*2 - 1) * 1400 * env
+thock := math.Sin(2*math.Pi*320*float64(i)/8000.0) * 900 * env
 binary.LittleEndian.PutUint16(buf[(pos+i)*2:(pos+i)*2+2], uint16(int16(noise+thock)))
 }
 pos += 720 + r.Intn(960)
 }
 return buf
 }
+
 func generateHoldChordPCM(seconds int) []byte {
 totalSamples := 8000 * seconds
-buf := make([]byte, totalSamples2)
+buf := make([]byte, totalSamples*2)
 chords := [][]float64{
 {261.63, 329.63, 392.00, 493.88},
 {220.00, 261.63, 329.63, 392.00},
@@ -455,15 +478,16 @@ chords := [][]float64{
 for i := 0; i < totalSamples; i++ {
 t := float64(i) / 8000.0
 chord := chords[int(t/2.5)%len(chords)]
-beatEnv := 0.6 + 0.4math.Sin(2math.Pi0.4t)
+beatEnv := 0.6 + 0.4*math.Sin(2*math.Pi*0.4*t)
 var mix float64
 for _, freq := range chord {
 mix += math.Sin(2 * math.Pi * freq * t)
 }
-binary.LittleEndian.PutUint16(buf[i2:i*2+2], uint16(int16((mix/float64(len(chord)))1600beatEnv)))
+binary.LittleEndian.PutUint16(buf[i*2:i*2+2], uint16(int16((mix/float64(len(chord)))*1600*beatEnv)))
 }
 return buf
 }
+
 func triggerTransfer(summary string) {
 target := cfg.TransferNumber
 if target == "" {
@@ -475,10 +499,12 @@ log.Printf("AMI connect error: %v", err)
 return
 }
 defer c.Close()
+
 r := bufio.NewReader(c)
 r.ReadString('\n')
 fmt.Fprintf(c, "Action: Login\r\nUsername: finny\r\nSecret: finnyami123\r\n\r\n")
 time.Sleep(100 * time.Millisecond)
+
 fmt.Fprintf(c, "Action: CoreShowChannels\r\n\r\n")
 c.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
 var activeChan string
@@ -495,6 +521,7 @@ if strings.Contains(line, "CoreShowChannelsComplete") {
 break
 }
 }
+
 if activeChan != "" {
 log.Printf("Redirecting caller channel %s -> %s (Reason: %s)", activeChan, target, summary)
 fmt.Fprintf(c, "Action: Redirect\r\nChannel: %s\r\nExten: %s\r\nContext: from-internal\r\nPriority: 1\r\n\r\n", activeChan, target)
@@ -503,6 +530,7 @@ time.Sleep(250 * time.Millisecond)
 log.Printf("No active caller channel found to transfer to %s", target)
 }
 }
+
 func frameEnergy(pcm []byte) int64 {
 var sum int64
 for i := 0; i+1 < len(pcm); i += 2 {
