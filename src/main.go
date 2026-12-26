@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 "bufio"
@@ -41,8 +41,6 @@ Content string `json:"content"`
 var cfg Config
 var typingPCM []byte
 var fallbackHoldPCM []byte
-var whisperExe string
-var whisperModel string
 
 func main() {
 f, _ := os.OpenFile("finny-runtime.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
@@ -53,15 +51,6 @@ if err != nil {
 log.Fatalf("config.json error: %v", err)
 }
 json.Unmarshal(data, &cfg)
-
-filepath.Walk("whisper", func(path string, info os.FileInfo, err error) error {
-if err == nil && strings.EqualFold(info.Name(), "whisper-cli.exe") {
-whisperExe = path
-}
-return nil
-})
-whisperModel = filepath.Join("whisper", "ggml-base.en.bin")
-log.Printf("Whisper STT: %s | Model: %s", whisperExe, whisperModel)
 
 typingPCM = generateKeyboardPCM(12)
 fallbackHoldPCM = generateHoldChordPCM(20)
@@ -78,7 +67,7 @@ ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.AudioSocketPort))
 if err != nil {
 log.Fatalf("Listen error: %v", err)
 }
-log.Printf("Finny ready on :%d (Auto-reset on hangup enabled)", cfg.AudioSocketPort)
+log.Printf("Finny ready on :%d (Jitter-free audio + Pre-roll STT enabled)", cfg.AudioSocketPort)
 
 for {
 conn, err := ln.Accept()
@@ -102,11 +91,11 @@ log.Println("==> New call connected! Starting fresh chat session.")
 messages := []Msg{
 {
 Role:    "system",
-Content: "You are Finny, a friendly, natural-sounding phone receptionist for Kahleel's personal Jellyfin server. Always start your reply by naturally repeating back or summarizing what the caller just said so they know you understood (for example: 'Got it, so you want to know if...' or 'Okay, you're having trouble with...'), then give a helpful 1-2 sentence spoken reply. If they want a human, representative, or Kahleel, include [TRANSFER]. If they ask if Jellyfin is online, down, or having issues, include [CHECK_SERVER].",
+Content: "You are Finny, a friendly, natural-sounding phone receptionist for Kahleel's personal Jellyfin server. Always start your reply by naturally repeating back or summarizing what the caller just said so they know you understood (for example: 'Got it, so you want to know if...' or 'Okay, you're asking about...'), then give a helpful 1-2 sentence spoken reply. If they want a human, representative, or Kahleel, include [TRANSFER]. If they ask if Jellyfin is online, down, or working, include [CHECK_SERVER].",
 },
 }
 
-audioCh := make(chan []byte, 64)
+audioCh := make(chan []byte, 128)
 go func() {
 defer cancel()
 hdr := make([]byte, 3)
@@ -137,8 +126,14 @@ default:
 }
 }()
 
-if g, err := os.ReadFile(filepath.Join("tools", "greeting.raw")); err == nil && len(g) >= 320 { streamPCM8k(ctx, conn, g) } else { speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help you today?") }
+if g, err := os.ReadFile(filepath.Join("tools", "greeting.raw")); err == nil && len(g) >= 320 {
+streamPCM8k(ctx, conn, g)
+} else {
+speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help you today?")
+}
 
+// Keep a 300ms pre-roll ring buffer so the first syllable is never clipped
+var preRoll [][]byte
 var speechBuf bytes.Buffer
 silenceFrames := 0
 speaking := false
@@ -148,14 +143,20 @@ select {
 case <-ctx.Done():
 return
 case chunk := <-audioCh:
-if frameEnergy(chunk) > 550 {
+if frameEnergy(chunk) > 420 {
+if !speaking {
 speaking = true
+for _, prev := range preRoll {
+speechBuf.Write(prev)
+}
+preRoll = nil
+}
 silenceFrames = 0
 speechBuf.Write(chunk)
 } else if speaking {
 speechBuf.Write(chunk)
 silenceFrames++
-if silenceFrames > 42 {
+if silenceFrames > 58 { // ~1.15s pause ensures full sentence capture
 speaking = false
 silenceFrames = 0
 audio := append([]byte(nil), speechBuf.Bytes()...)
@@ -199,6 +200,11 @@ return
 speak(ctx, conn, reply)
 }
 }
+} else {
+preRoll = append(preRoll, chunk)
+if len(preRoll) > 15 {
+preRoll = preRoll[1:]
+}
 }
 }
 }
@@ -208,18 +214,19 @@ wavPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_in_%d.wav", time.Now()
 defer os.Remove(wavPath)
 writeWav16k(wavPath, pcm)
 
-pyPath := filepath.Join("tools", "venv", "Scripts", "python.exe")
+uvxPath := filepath.Join("tools", "uvx.exe")
 sttScript := filepath.Join("tools", "stt.py")
-cmd := exec.Command(pyPath, sttScript, wavPath)
-out, err := cmd.CombinedOutput()
+cmd := exec.Command(uvxPath, "--from", "faster-whisper", "python", sttScript, wavPath)
+out, err := cmd.Output()
 if err != nil {
-log.Printf("STT error: %v | %s", err, string(out))
+log.Printf("STT error: %v", err)
 return ""
 }
 txt := strings.TrimSpace(string(out))
 log.Printf("Whisper heard: %q", txt)
 return txt
 }
+
 func speak(ctx context.Context, conn net.Conn, text string) {
 if ctx.Err() != nil {
 return
@@ -229,10 +236,10 @@ rawPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_out_%d.raw", time.Now(
 defer os.Remove(mp3Path)
 defer os.Remove(rawPath)
 
-pyPath := filepath.Join("tools", "venv", "Scripts", "python.exe")
+uvxPath := filepath.Join("tools", "uvx.exe")
 ffPath := filepath.Join("tools", "ffmpeg.exe")
 
-ttsCmd := exec.CommandContext(ctx, edgePath, "--voice", "en-US-EmmaMultilingualNeural", "--rate=+4%", "--text", text, "--write-media", mp3Path)
+ttsCmd := exec.CommandContext(ctx, uvxPath, "--from", "edge-tts", "edge-tts", "--voice", "en-US-EmmaMultilingualNeural", "--rate=+4%", "--text", text, "--write-media", mp3Path)
 if out, err := ttsCmd.CombinedOutput(); err == nil {
 ffCmd := exec.CommandContext(ctx, ffPath, "-y", "-i", mp3Path, "-af", "highpass=f=200,lowpass=f=3400,aresample=8000:resampler=soxr", "-ac", "1", "-f", "s16le", rawPath)
 if ffOut, err := ffCmd.CombinedOutput(); err == nil {
@@ -246,42 +253,21 @@ log.Printf("FFmpeg error: %v | %s", err, string(ffOut))
 } else {
 log.Printf("edge-tts error: %v | %s", err, string(out))
 }
+}
 
+// Deadline-paced 20ms streaming eliminates Windows timer drift & audio choppiness
+func streamPCM8k(ctx context.Context, conn net.Conn, pcm8k []byte) {
+nextTick := time.Now()
+for i := 0; i+320 <= len(pcm8k); i += 320 {
 if ctx.Err() != nil {
 return
 }
-cmd := exec.CommandContext(ctx, cfg.PiperExe, "--model", cfg.PiperVoice, "--output_raw")
-cmd.Stdin = strings.NewReader(text)
-var out bytes.Buffer
-cmd.Stdout = &out
-if err := cmd.Run(); err != nil {
-return
-}
-raw22k := out.Bytes()
-inSamples := len(raw22k) / 2
-ratio := 22050.0 / 8000.0
-outSamples := int(float64(inSamples) / ratio)
-pcm8k := make([]byte, outSamples*2)
-for i := 0; i < outSamples; i++ {
-idx := int(float64(i) * ratio)
-if idx < inSamples {
-copy(pcm8k[i*2:i*2+2], raw22k[idx*2:idx*2+2])
-}
-}
-streamPCM8k(ctx, conn, pcm8k)
-}
-
-func streamPCM8k(ctx context.Context, conn net.Conn, pcm8k []byte) {
-ticker := time.NewTicker(20 * time.Millisecond)
-defer ticker.Stop()
-for i := 0; i+320 <= len(pcm8k); i += 320 {
-select {
-case <-ctx.Done():
-return
-case <-ticker.C:
 if !sendAudioFrame(conn, pcm8k[i:i+320]) {
 return
 }
+nextTick = nextTick.Add(20 * time.Millisecond)
+if sleep := time.Until(nextTick); sleep > 0 {
+time.Sleep(sleep)
 }
 }
 }
@@ -317,8 +303,7 @@ return ans
 }
 
 func streamTypingUntilReady(ctx context.Context, conn net.Conn, respCh <-chan string) string {
-ticker := time.NewTicker(20 * time.Millisecond)
-defer ticker.Stop()
+nextTick := time.Now()
 offset := 0
 for {
 select {
@@ -326,12 +311,16 @@ case <-ctx.Done():
 return ""
 case ans := <-respCh:
 return ans
-case <-ticker.C:
+default:
 if offset+320 > len(typingPCM) {
 offset = 0
 }
 sendAudioFrame(conn, typingPCM[offset:offset+320])
 offset += 320
+nextTick = nextTick.Add(20 * time.Millisecond)
+if sleep := time.Until(nextTick); sleep > 0 {
+time.Sleep(sleep)
+}
 }
 }
 }
@@ -341,15 +330,13 @@ pcm := fallbackHoldPCM
 if custom, err := os.ReadFile("hold.raw"); err == nil && len(custom) > 3200 {
 pcm = custom
 }
-ticker := time.NewTicker(20 * time.Millisecond)
-defer ticker.Stop()
+nextTick := time.Now()
 end := time.Now().Add(duration)
 offset := 0
 for time.Now().Before(end) {
-select {
-case <-ctx.Done():
+if ctx.Err() != nil {
 return
-case <-ticker.C:
+}
 if offset+320 > len(pcm) {
 offset = 0
 }
@@ -357,6 +344,9 @@ if !sendAudioFrame(conn, pcm[offset:offset+320]) {
 return
 }
 offset += 320
+nextTick = nextTick.Add(20 * time.Millisecond)
+if sleep := time.Until(nextTick); sleep > 0 {
+time.Sleep(sleep)
 }
 }
 }
@@ -473,11 +463,20 @@ f.Write(up)
 }
 
 func checkJellyfinHealth() string {
-req, _ := http.NewRequest("GET", cfg.JellyfinURL+"/System/Info", nil)
-req.Header.Set("X-Emby-Token", cfg.JellyfinAPIKey)
-resp, err := http.DefaultClient.Do(req)
-if err != nil || resp.StatusCode != 200 {
-return "Thanks for holding! I checked Jellyfin, and it looks like the server is offline right now."
+baseURL := strings.TrimRight(cfg.JellyfinURL, "/")
+if baseURL == "" {
+baseURL = "http://127.0.0.1:8096"
 }
-return "Thanks for holding! I just checked Jellyfin, and the server is online and running smoothly."
+client := &http.Client{Timeout: 4 * time.Second}
+resp, err := client.Get(baseURL + "/System/Info/Public")
+if err != nil {
+log.Printf("Jellyfin health error (%s): %v", baseURL, err)
+return "Thanks for holding! I checked Jellyfin on port 8096, and it looks like the server isn't responding right now."
+}
+defer resp.Body.Close()
+if resp.StatusCode == 200 {
+log.Printf("Jellyfin health OK (%s)", baseURL)
+return "Thanks for holding! I just checked your Jellyfin server, and it is online and running smoothly."
+}
+return "Thanks for holding! Jellyfin returned an unexpected status, so you may want to restart it."
 }
