@@ -237,9 +237,13 @@ messages = append(messages, Msg{Role: "assistant", Content: reply})
 
 if strings.Contains(reply, "[MCP:") {
 toolName, toolArg := parseMCPTag(reply)
-speak(ctx, conn, "One sec, checking Jellyfin for you.")
-playHoldMusic(ctx, conn, 2*time.Second)
-speak(ctx, conn, callJellyfinMCP(toolName, toolArg))
+if chk, err := os.ReadFile(filepath.Join("tools", "checking.raw")); err == nil && len(chk) >= 320 {
+streamPCM8k(ctx, conn, chk)
+}
+resCh := make(chan string, 1)
+go func() { resCh <- callJellyfinMCP(toolName, toolArg) }()
+playHoldMusic(ctx, conn, 500*time.Millisecond)
+speak(ctx, conn, <-resCh)
 } else if strings.Contains(reply, "[TRANSFER]") {
 speak(ctx, conn, "Sure thing, putting you on hold while I reach Kahleel.")
 playHoldMusic(ctx, conn, 2*time.Second)
