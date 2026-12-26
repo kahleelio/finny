@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 "bufio"
@@ -18,6 +18,7 @@ import (
 "path/filepath"
 "runtime/debug"
 "strings"
+"syscall"
 "time"
 )
 
@@ -26,6 +27,7 @@ WindowsIP       string `json:"windows_ip"`
 AudioSocketPort int    `json:"audiosocket_port"`
 FreePBXIP       string `json:"freepbx_ip"`
 OwnerExtension  string `json:"owner_extension"`
+TransferNumber  string `json:"transfer_number"`
 JellyfinURL     string `json:"jellyfin_url"`
 JellyfinAPIKey  string `json:"jellyfin_api_key"`
 ModelPath       string `json:"model_path"`
@@ -43,6 +45,9 @@ var typingPCM []byte
 var fallbackHoldPCM []byte
 
 func main() {
+winmm := syscall.NewLazyDLL("winmm.dll")
+winmm.NewProc("timeBeginPeriod").Call(1)
+
 f, _ := os.OpenFile("finny-runtime.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 log.SetOutput(io.MultiWriter(os.Stdout, f))
 
@@ -59,19 +64,20 @@ serverExe := filepath.Join("engine", "llama-server.exe")
 if _, err := os.Stat(serverExe); err == nil {
 cmd := exec.Command(serverExe, "-m", cfg.ModelPath, "--host", "127.0.0.1", "--port", "8081", "-c", "1024", "-t", "4")
 if err := cmd.Start(); err == nil {
-log.Println("Started persistent llama-server on 127.0.0.1:8081")
+log.Println("Started fast 4-thread llama-server on 127.0.0.1:8081")
+}
+}
+
 audioCmd := exec.Command(filepath.Join("tools", "uvx.exe"), "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
 if err := audioCmd.Start(); err == nil {
-log.Println("Started persistent Audio Server (Whisper + Emma TTS) on 127.0.0.1:8085")
-}
-}
+log.Println("Started persistent Audio Server (tiny.en + Emma) on 127.0.0.1:8085")
 }
 
 ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.AudioSocketPort))
 if err != nil {
 log.Fatalf("Listen error: %v", err)
 }
-log.Printf("Finny ready on :%d (Jitter-free audio + Pre-roll STT enabled)", cfg.AudioSocketPort)
+log.Printf("Finny ready on :%d (1ms audio timer + fast replies + transfer %s)", cfg.AudioSocketPort, cfg.TransferNumber)
 
 for {
 conn, err := ln.Accept()
@@ -95,7 +101,7 @@ log.Println("==> New call connected! Starting fresh chat session.")
 messages := []Msg{
 {
 Role:    "system",
-Content: "You are Finny, Kahleel's sharp, friendly phone receptionist for his Jellyfin media server. Rules: 1) Sound like a real human on a phone callâ€”casual, direct, zero corporate filler or robotic fluff. 2) Briefly confirm what the caller just asked in 4-6 words, then answer in 1 short sentence. 3) If they ask if Jellyfin is working or down, include [CHECK_SERVER]. 4) If they want Kahleel or a real person, include [TRANSFER].",
+Content: "You are Finny, Kahleel's casual phone receptionist for his Jellyfin server. Strict rule: reply in ONE short spoken sentence under 12 words. Confirm what they asked in 3 words, then answer. No filler. Add [CHECK_SERVER] if they ask if Jellyfin is up/down. Add [TRANSFER] if they want Kahleel or a human.",
 },
 }
 
@@ -133,10 +139,9 @@ default:
 if g, err := os.ReadFile(filepath.Join("tools", "greeting.raw")); err == nil && len(g) >= 320 {
 streamPCM8k(ctx, conn, g)
 } else {
-speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help you today?")
+speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help?")
 }
 
-// Keep a 300ms pre-roll ring buffer so the first syllable is never clipped
 var preRoll [][]byte
 var speechBuf bytes.Buffer
 silenceFrames := 0
@@ -160,7 +165,7 @@ speechBuf.Write(chunk)
 } else if speaking {
 speechBuf.Write(chunk)
 silenceFrames++
-if silenceFrames > 28 { // ~1.15s pause ensures full sentence capture
+if silenceFrames > 28 {
 speaking = false
 silenceFrames = 0
 audio := append([]byte(nil), speechBuf.Bytes()...)
@@ -171,7 +176,7 @@ if ctx.Err() != nil {
 return
 }
 if userText == "" {
-speak(ctx, conn, "Sorry, I didn't quite catch that - could you say that one more time?")
+speak(ctx, conn, "Sorry, I missed that - say that again?")
 continue
 }
 
@@ -190,12 +195,12 @@ clean := strings.TrimSpace(strings.ReplaceAll(reply, "[CHECK_SERVER]", ""))
 if clean != "" {
 speak(ctx, conn, clean)
 }
-speak(ctx, conn, "Let me put you on a quick hold while I check the Jellyfin server.")
-playHoldMusic(ctx, conn, 3*time.Second)
+speak(ctx, conn, "One sec, putting you on hold while I check Jellyfin.")
+playHoldMusic(ctx, conn, 2*time.Second)
 speak(ctx, conn, checkJellyfinHealth())
 } else if strings.Contains(reply, "[TRANSFER]") {
-speak(ctx, conn, "No problem at all - I'm placing you on hold while I reach Kahleel for you.")
-playHoldMusic(ctx, conn, 3*time.Second)
+speak(ctx, conn, "Sure thing, putting you on hold while I reach Kahleel.")
+playHoldMusic(ctx, conn, 2*time.Second)
 if ctx.Err() == nil {
 triggerTransfer(userText)
 }
@@ -246,6 +251,7 @@ if err == nil && len(pcm8k) >= 320 {
 streamPCM8k(ctx, conn, pcm8k)
 }
 }
+
 func streamPCM8k(ctx context.Context, conn net.Conn, pcm8k []byte) {
 nextTick := time.Now()
 for i := 0; i+320 <= len(pcm8k); i += 320 {
@@ -265,15 +271,15 @@ time.Sleep(sleep)
 func askWarmLLM(messages []Msg) string {
 reqBody, _ := json.Marshal(map[string]interface{}{
 "messages":     messages,
-"max_tokens":   85,
-"temperature":  0.4,
+"max_tokens":   28,
+"temperature":  0.3,
 "cache_prompt": false,
 })
-client := &http.Client{Timeout: 12 * time.Second}
+client := &http.Client{Timeout: 8 * time.Second}
 llmURL := "http://" + "127.0.0.1:8081/v1/chat/completions"
 resp, err := client.Post(llmURL, "application/json", bytes.NewReader(reqBody))
 if err != nil {
-return "Got it, let me check on that for you right away."
+return "Got it, checking that for you now."
 }
 defer resp.Body.Close()
 
@@ -285,7 +291,7 @@ Content string `json:"content"`
 } `json:"choices"`
 }
 if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
-return "Sure thing, let me help you with that."
+return "Sure thing, let me help with that."
 }
 ans := strings.TrimSpace(parsed.Choices[0].Message.Content)
 log.Printf("Finny reply: %s", ans)
@@ -390,18 +396,46 @@ return buf
 }
 
 func triggerTransfer(summary string) {
+target := cfg.TransferNumber
+if target == "" {
+target = "4075550199"
+}
 c, err := net.DialTimeout("tcp", cfg.FreePBXIP+":5038", 3*time.Second)
 if err != nil {
+log.Printf("AMI connect error: %v", err)
 return
 }
 defer c.Close()
+
 r := bufio.NewReader(c)
 r.ReadString('\n')
 fmt.Fprintf(c, "Action: Login\r\nUsername: finny\r\nSecret: finnyami123\r\n\r\n")
-time.Sleep(150 * time.Millisecond)
-fmt.Fprintf(c, "Action: Redirect\r\nChannel: AudioSocket\r\nExten: %s\r\nContext: from-internal\r\nPriority: 1\r\n\r\n", cfg.OwnerExtension)
-time.Sleep(150 * time.Millisecond)
-log.Printf("Transferred to %s (%s)", cfg.OwnerExtension, summary)
+time.Sleep(100 * time.Millisecond)
+
+fmt.Fprintf(c, "Action: CoreShowChannels\r\n\r\n")
+c.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+var activeChan string
+for {
+line, err := r.ReadString('\n')
+if err != nil {
+break
+}
+line = strings.TrimSpace(line)
+if strings.HasPrefix(line, "Channel:") && !strings.Contains(line, "AudioSocket") {
+activeChan = strings.TrimSpace(strings.TrimPrefix(line, "Channel:"))
+}
+if strings.Contains(line, "CoreShowChannelsComplete") {
+break
+}
+}
+
+if activeChan != "" {
+log.Printf("Redirecting caller channel %s -> %s (Reason: %s)", activeChan, target, summary)
+fmt.Fprintf(c, "Action: Redirect\r\nChannel: %s\r\nExten: %s\r\nContext: from-internal\r\nPriority: 1\r\n\r\n", activeChan, target)
+time.Sleep(250 * time.Millisecond)
+} else {
+log.Printf("No active caller channel found to transfer to %s", target)
+}
 }
 
 func frameEnergy(pcm []byte) int64 {
@@ -416,42 +450,6 @@ sum += int64(s)
 return sum / int64(len(pcm)/2)
 }
 
-func writeWav16k(path string, pcm []byte) {
-f, err := os.Create(path)
-if err != nil {
-return
-}
-defer f.Close()
-
-inSamples := len(pcm) / 2
-up := make([]byte, inSamples*4)
-for i := 0; i < inSamples; i++ {
-s0 := int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2]))
-s1 := s0
-if i+1 < inSamples {
-s1 = int16(binary.LittleEndian.Uint16(pcm[(i+1)*2 : (i+1)*2+2]))
-}
-mid := int16((int32(s0) + int32(s1)) / 2)
-binary.LittleEndian.PutUint16(up[i*4:i*4+2], uint16(s0))
-binary.LittleEndian.PutUint16(up[i*4+2:i*4+4], uint16(mid))
-}
-upLen := uint32(len(up))
-
-f.WriteString("RIFF")
-binary.Write(f, binary.LittleEndian, uint32(36+upLen))
-f.WriteString("WAVEfmt ")
-binary.Write(f, binary.LittleEndian, uint32(16))
-binary.Write(f, binary.LittleEndian, uint16(1))
-binary.Write(f, binary.LittleEndian, uint16(1))
-binary.Write(f, binary.LittleEndian, uint32(16000))
-binary.Write(f, binary.LittleEndian, uint32(32000))
-binary.Write(f, binary.LittleEndian, uint16(2))
-binary.Write(f, binary.LittleEndian, uint16(16))
-f.WriteString("data")
-binary.Write(f, binary.LittleEndian, upLen)
-f.Write(up)
-}
-
 func checkJellyfinHealth() string {
 baseURL := strings.TrimRight(cfg.JellyfinURL, "/")
 if baseURL == "" {
@@ -461,12 +459,12 @@ client := &http.Client{Timeout: 4 * time.Second}
 resp, err := client.Get(baseURL + "/System/Info/Public")
 if err != nil {
 log.Printf("Jellyfin health error (%s): %v", baseURL, err)
-return "Thanks for holding! I checked Jellyfin on port 8096, and it looks like the server isn't responding right now."
+return "Thanks for holding! Jellyfin isn't responding on port 8096 right now."
 }
 defer resp.Body.Close()
 if resp.StatusCode == 200 {
 log.Printf("Jellyfin health OK (%s)", baseURL)
-return "Thanks for holding! I just checked your Jellyfin server, and it is online and running smoothly."
+return "Thanks for holding! Your Jellyfin server is online and running smoothly."
 }
-return "Thanks for holding! Jellyfin returned an unexpected status, so you may want to restart it."
+return "Thanks for holding! Jellyfin returned an unexpected status."
 }
