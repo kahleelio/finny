@@ -1,0 +1,1 @@
+{"windows_ip":"192.168.1.XXX","audiosocket_port":9092,"freepbx_ip":"192.168.1.221","owner_extension":"1234","jellyfin_url":"http://localhost:8096","jellyfin_api_key":"YOUR_JELLYFIN_API_KEY","model_path":"1.5B.gguf","piper_exe":"piper/piper.exe","piper_voice":"voices/en_US-kristin-medium.onnx","vosk_model":"vosk-model-small-en-us-0.15"}

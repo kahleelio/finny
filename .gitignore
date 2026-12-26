@@ -1,0 +1,17 @@
+*.exe
+*.dll
+*.zip
+*.gguf
+*.bin
+*.onnx
+*.onnx.json
+*.raw
+*.log
+*.part
+engine/
+piper/
+voices/
+whisper/
+vosk-model-small-en-us-0.15/
+tools/
+config.json
