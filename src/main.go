@@ -31,8 +31,6 @@ TransferNumber  string `json:"transfer_number"`
 JellyfinURL     string `json:"jellyfin_url"`
 JellyfinAPIKey  string `json:"jellyfin_api_key"`
 ModelPath       string `json:"model_path"`
-PiperExe        string `json:"piper_exe"`
-PiperVoice      string `json:"piper_voice"`
 }
 
 type Msg struct {
@@ -68,16 +66,22 @@ log.Println("Started fast 4-thread llama-server on 127.0.0.1:8081")
 }
 }
 
-audioCmd := exec.Command(filepath.Join("tools", "uvx.exe"), "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
+uvx := filepath.Join("tools", "uvx.exe")
+audioCmd := exec.Command(uvx, "--from", "faster-whisper", "--with", "edge-tts", "python", filepath.Join("tools", "audio_server.py"))
 if err := audioCmd.Start(); err == nil {
-log.Println("Started persistent Audio Server (tiny.en + Emma) on 127.0.0.1:8085")
+log.Println("Started Audio Server (Whisper small.en + Emma) on 127.0.0.1:8085")
+}
+
+mcpCmd := exec.Command(uvx, "python", filepath.Join("tools", "jellyfin_mcp.py"))
+if err := mcpCmd.Start(); err == nil {
+log.Println("Started Jellyfin MCP Server on 127.0.0.1:8086")
 }
 
 ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.AudioSocketPort))
 if err != nil {
 log.Fatalf("Listen error: %v", err)
 }
-log.Printf("Finny ready on :%d (1ms audio timer + fast replies + transfer %s)", cfg.AudioSocketPort, cfg.TransferNumber)
+log.Printf("Finny fully wired on :%d (MCP + Few-shot trained + 1ms timer)", cfg.AudioSocketPort)
 
 for {
 conn, err := ln.Accept()
@@ -101,8 +105,22 @@ log.Println("==> New call connected! Starting fresh chat session.")
 messages := []Msg{
 {
 Role:    "system",
-Content: "You are Finny, Kahleel's casual phone receptionist for his Jellyfin server. Strict rule: reply in ONE short spoken sentence under 12 words. Confirm what they asked in 3 words, then answer. No filler. Add [CHECK_SERVER] if they ask if Jellyfin is up/down. Add [TRANSFER] if they want Kahleel or a human.",
+Content: "You are Finny, Kahleel's sharp, casual phone receptionist for his Jellyfin media server. Rules: 1) Reply in ONE short spoken sentence under 12 words. 2) Echo what the caller asked in 3-4 words, then answer or trigger a tag. 3) Available tags: [MCP:get_server_status], [MCP:search_library|TITLE], [MCP:get_recent_items], [MCP:get_active_streams], [MCP:scan_library], [TRANSFER]. Never explain tags.",
 },
+{Role: "user", Content: "Is Jellyfin working right now?"},
+{Role: "assistant", Content: "Checking Jellyfin status now. [MCP:get_server_status]"},
+{Role: "user", Content: "Do you have the movie Interstellar?"},
+{Role: "assistant", Content: "Searching for Interstellar now. [MCP:search_library|Interstellar]"},
+{Role: "user", Content: "What new movies or shows were added recently?"},
+{Role: "assistant", Content: "Checking recent Jellyfin additions. [MCP:get_recent_items]"},
+{Role: "user", Content: "Is anyone watching anything on the server right now?"},
+{Role: "assistant", Content: "Checking active streams now. [MCP:get_active_streams]"},
+{Role: "user", Content: "Can you refresh or scan the library?"},
+{Role: "assistant", Content: "Starting a library scan now. [MCP:scan_library]"},
+{Role: "user", Content: "Let me talk to Kahleel or a real person."},
+{Role: "assistant", Content: "Connecting you to Kahleel now. [TRANSFER]"},
+{Role: "user", Content: "My video keeps buffering on my TV."},
+{Role: "assistant", Content: "Buffering on your TV - try lowering playback quality to 720p."},
 }
 
 audioCh := make(chan []byte, 128)
@@ -140,6 +158,15 @@ if g, err := os.ReadFile(filepath.Join("tools", "greeting.raw")); err == nil && 
 streamPCM8k(ctx, conn, g)
 } else {
 speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help?")
+}
+
+drainLoop:
+for {
+select {
+case <-audioCh:
+default:
+break drainLoop
+}
 }
 
 var preRoll [][]byte
@@ -190,14 +217,11 @@ return
 }
 messages = append(messages, Msg{Role: "assistant", Content: reply})
 
-if strings.Contains(reply, "[CHECK_SERVER]") {
-clean := strings.TrimSpace(strings.ReplaceAll(reply, "[CHECK_SERVER]", ""))
-if clean != "" {
-speak(ctx, conn, clean)
-}
-speak(ctx, conn, "One sec, putting you on hold while I check Jellyfin.")
+if strings.Contains(reply, "[MCP:") {
+toolName, toolArg := parseMCPTag(reply)
+speak(ctx, conn, "One sec, checking Jellyfin for you.")
 playHoldMusic(ctx, conn, 2*time.Second)
-speak(ctx, conn, checkJellyfinHealth())
+speak(ctx, conn, callJellyfinMCP(toolName, toolArg))
 } else if strings.Contains(reply, "[TRANSFER]") {
 speak(ctx, conn, "Sure thing, putting you on hold while I reach Kahleel.")
 playHoldMusic(ctx, conn, 2*time.Second)
@@ -218,6 +242,7 @@ preRoll = preRoll[1:]
 }
 }
 }
+
 func transcribeWhisper(pcm []byte) string {
 client := &http.Client{Timeout: 8 * time.Second}
 url := "http://" + "127.0.0.1:8085/stt"
@@ -279,7 +304,7 @@ client := &http.Client{Timeout: 8 * time.Second}
 llmURL := "http://" + "127.0.0.1:8081/v1/chat/completions"
 resp, err := client.Post(llmURL, "application/json", bytes.NewReader(reqBody))
 if err != nil {
-return "Got it, checking that for you now."
+return "Got it, checking that now. [MCP:get_server_status]"
 }
 defer resp.Body.Close()
 
@@ -291,13 +316,62 @@ Content string `json:"content"`
 } `json:"choices"`
 }
 if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
-return "Sure thing, let me help with that."
+return "Sure thing, checking Jellyfin. [MCP:get_server_status]"
 }
 ans := strings.TrimSpace(parsed.Choices[0].Message.Content)
 log.Printf("Finny reply: %s", ans)
 return ans
 }
 
+func parseMCPTag(reply string) (string, string) {
+s := strings.Index(reply, "[MCP:")
+e := strings.Index(reply[s:], "]")
+if s == -1 || e == -1 {
+return "get_server_status", ""
+}
+inner := reply[s+5 : s+e]
+Use code with caution.
+parts := strings.SplitN(inner, "|", 2)
+if len(parts) == 2 {
+return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+}
+return strings.TrimSpace(parts[0]), ""
+}
+func callJellyfinMCP(toolName, queryArg string) string {
+args := map[string]interface{}{}
+if queryArg != "" {
+args["query"] = queryArg
+}
+rpcReq, _ := json.Marshal(map[string]interface{}{
+"jsonrpc": "2.0",
+"id":      1,
+"method":  "tools/call",
+"params": map[string]interface{}{
+"name":      toolName,
+"arguments": args,
+},
+})
+client := &http.Client{Timeout: 5 * time.Second}
+mcpURL := "http://" + "127.0.0.1:8086/mcp"
+resp, err := client.Post(mcpURL, "application/json", bytes.NewReader(rpcReq))
+if err != nil {
+return "Sorry, I couldn't reach the Jellyfin MCP server right now."
+}
+defer resp.Body.Close()
+var rpcResp struct {
+Result struct {
+Content []struct {
+Text string json:"text"
+} json:"content"
+} json:"result"
+}
+if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err == nil && len(rpcResp.Result.Content) > 0 {
+out := rpcResp.Result.Content[0].Text
+log.Printf("MCP [%s] -> %s", toolName, out)
+return out
+}
+return "Done checking Jellyfin."
+}
 func streamTypingUntilReady(ctx context.Context, conn net.Conn, respCh <-chan string) string {
 nextTick := time.Now()
 offset := 0
@@ -320,7 +394,6 @@ time.Sleep(sleep)
 }
 }
 }
-
 func playHoldMusic(ctx context.Context, conn net.Conn, duration time.Duration) {
 pcm := fallbackHoldPCM
 if custom, err := os.ReadFile("hold.raw"); err == nil && len(custom) > 3200 {
@@ -346,7 +419,6 @@ time.Sleep(sleep)
 }
 }
 }
-
 func sendAudioFrame(conn net.Conn, chunk []byte) bool {
 frame := make([]byte, 323)
 frame[0] = 0x10
@@ -355,27 +427,25 @@ copy(frame[3:], chunk)
 _, err := conn.Write(frame)
 return err == nil
 }
-
 func generateKeyboardPCM(seconds int) []byte {
 totalSamples := 8000 * seconds
-buf := make([]byte, totalSamples*2)
+buf := make([]byte, totalSamples2)
 r := rand.New(rand.NewSource(42))
 pos := 400
 for pos < totalSamples-200 {
 for i := 0; i < 140 && pos+i < totalSamples; i++ {
 env := math.Exp(-float64(i) / 28.0)
-noise := (r.Float64()*2 - 1) * 1400 * env
-thock := math.Sin(2*math.Pi*320*float64(i)/8000.0) * 900 * env
+noise := (r.Float64()2 - 1) * 1400 * env
+thock := math.Sin(2math.Pi320*float64(i)/8000.0) * 900 * env
 binary.LittleEndian.PutUint16(buf[(pos+i)*2:(pos+i)*2+2], uint16(int16(noise+thock)))
 }
 pos += 720 + r.Intn(960)
 }
 return buf
 }
-
 func generateHoldChordPCM(seconds int) []byte {
 totalSamples := 8000 * seconds
-buf := make([]byte, totalSamples*2)
+buf := make([]byte, totalSamples2)
 chords := [][]float64{
 {261.63, 329.63, 392.00, 493.88},
 {220.00, 261.63, 329.63, 392.00},
@@ -385,16 +455,15 @@ chords := [][]float64{
 for i := 0; i < totalSamples; i++ {
 t := float64(i) / 8000.0
 chord := chords[int(t/2.5)%len(chords)]
-beatEnv := 0.6 + 0.4*math.Sin(2*math.Pi*0.4*t)
+beatEnv := 0.6 + 0.4math.Sin(2math.Pi0.4t)
 var mix float64
 for _, freq := range chord {
 mix += math.Sin(2 * math.Pi * freq * t)
 }
-binary.LittleEndian.PutUint16(buf[i*2:i*2+2], uint16(int16((mix/float64(len(chord)))*1600*beatEnv)))
+binary.LittleEndian.PutUint16(buf[i2:i*2+2], uint16(int16((mix/float64(len(chord)))1600beatEnv)))
 }
 return buf
 }
-
 func triggerTransfer(summary string) {
 target := cfg.TransferNumber
 if target == "" {
@@ -406,12 +475,10 @@ log.Printf("AMI connect error: %v", err)
 return
 }
 defer c.Close()
-
 r := bufio.NewReader(c)
 r.ReadString('\n')
 fmt.Fprintf(c, "Action: Login\r\nUsername: finny\r\nSecret: finnyami123\r\n\r\n")
 time.Sleep(100 * time.Millisecond)
-
 fmt.Fprintf(c, "Action: CoreShowChannels\r\n\r\n")
 c.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
 var activeChan string
@@ -428,7 +495,6 @@ if strings.Contains(line, "CoreShowChannelsComplete") {
 break
 }
 }
-
 if activeChan != "" {
 log.Printf("Redirecting caller channel %s -> %s (Reason: %s)", activeChan, target, summary)
 fmt.Fprintf(c, "Action: Redirect\r\nChannel: %s\r\nExten: %s\r\nContext: from-internal\r\nPriority: 1\r\n\r\n", activeChan, target)
@@ -437,7 +503,6 @@ time.Sleep(250 * time.Millisecond)
 log.Printf("No active caller channel found to transfer to %s", target)
 }
 }
-
 func frameEnergy(pcm []byte) int64 {
 var sum int64
 for i := 0; i+1 < len(pcm); i += 2 {
@@ -448,23 +513,4 @@ s = -s
 sum += int64(s)
 }
 return sum / int64(len(pcm)/2)
-}
-
-func checkJellyfinHealth() string {
-baseURL := strings.TrimRight(cfg.JellyfinURL, "/")
-if baseURL == "" {
-baseURL = "http://127.0.0.1:8096"
-}
-client := &http.Client{Timeout: 4 * time.Second}
-resp, err := client.Get(baseURL + "/System/Info/Public")
-if err != nil {
-log.Printf("Jellyfin health error (%s): %v", baseURL, err)
-return "Thanks for holding! Jellyfin isn't responding on port 8096 right now."
-}
-defer resp.Body.Close()
-if resp.StatusCode == 200 {
-log.Printf("Jellyfin health OK (%s)", baseURL)
-return "Thanks for holding! Your Jellyfin server is online and running smoothly."
-}
-return "Thanks for holding! Jellyfin returned an unexpected status."
 }
