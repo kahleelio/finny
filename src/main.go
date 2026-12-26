@@ -266,7 +266,7 @@ preRoll = preRoll[1:]
 }
 }
 func transcribeWhisper(pcm []byte) string {
-client := &http.Client{Timeout: 20 * time.Second}
+client := &http.Client{Timeout: 45 * time.Second}
 url := "http://" + "127.0.0.1:8085/stt"
 resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(pcm))
 if err != nil {
@@ -284,7 +284,7 @@ func speak(ctx context.Context, conn net.Conn, text string) {
 if ctx.Err() != nil || strings.TrimSpace(text) == "" {
 return
 }
-client := &http.Client{Timeout: 20 * time.Second}
+client := &http.Client{Timeout: 45 * time.Second}
 url := "http://" + "127.0.0.1:8085/tts"
 req, _ := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(text))
 resp, err := client.Do(req)
@@ -324,7 +324,7 @@ reqBody, _ := json.Marshal(map[string]interface{}{
 "temperature":  0.3,
 "cache_prompt": false,
 })
-client := &http.Client{Timeout: 20 * time.Second}
+client := &http.Client{Timeout: 45 * time.Second}
 llmURL := "http://" + "127.0.0.1:8081/v1/chat/completions"
 resp, err := client.Post(llmURL, "application/json", bytes.NewReader(reqBody))
 if err != nil {
