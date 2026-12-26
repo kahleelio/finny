@@ -99,7 +99,8 @@ ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", cfg.AudioSocketPort))
 if err != nil {
 log.Fatalf("Listen error: %v", err)
 }
-log.Printf("Finny fully wired on :%d (MCP + Few-shot trained + 1ms timer)", cfg.AudioSocketPort)
+log.Printf("Finny fully wired on :%d (MCP + Few-shot trained + 1ms timer + Self-Heal Watchdog)", cfg.AudioSocketPort)
+go runSelfHealWatchdog()
 
 for {
 conn, err := ln.Accept()
