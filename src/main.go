@@ -137,7 +137,7 @@ default:
 }
 }()
 
-speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help you today?")
+if g, err := os.ReadFile(filepath.Join("tools", "greeting.raw")); err == nil && len(g) >= 320 { streamPCM8k(ctx, conn, g) } else { speak(ctx, conn, "Hey there! Thanks for calling Jellyfin support, this is Finny. How can I help you today?") }
 
 var speechBuf bytes.Buffer
 silenceFrames := 0
@@ -208,9 +208,9 @@ wavPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_in_%d.wav", time.Now()
 defer os.Remove(wavPath)
 writeWav16k(wavPath, pcm)
 
-uvxPath := filepath.Join("tools", "uvx.exe")
+pyPath := filepath.Join("tools", "venv", "Scripts", "python.exe")
 sttScript := filepath.Join("tools", "stt.py")
-cmd := exec.Command(uvxPath, "--from", "faster-whisper", "python", sttScript, wavPath)
+cmd := exec.Command(pyPath, sttScript, wavPath)
 out, err := cmd.CombinedOutput()
 if err != nil {
 log.Printf("STT error: %v | %s", err, string(out))
@@ -229,10 +229,10 @@ rawPath := filepath.Join(os.TempDir(), fmt.Sprintf("finny_out_%d.raw", time.Now(
 defer os.Remove(mp3Path)
 defer os.Remove(rawPath)
 
-uvxPath := filepath.Join("tools", "uvx.exe")
+pyPath := filepath.Join("tools", "venv", "Scripts", "python.exe")
 ffPath := filepath.Join("tools", "ffmpeg.exe")
 
-ttsCmd := exec.CommandContext(ctx, uvxPath, "--from", "edge-tts", "edge-tts", "--voice", "en-US-EmmaMultilingualNeural", "--rate=+4%", "--text", text, "--write-media", mp3Path)
+ttsCmd := exec.CommandContext(ctx, edgePath, "--voice", "en-US-EmmaMultilingualNeural", "--rate=+4%", "--text", text, "--write-media", mp3Path)
 if out, err := ttsCmd.CombinedOutput(); err == nil {
 ffCmd := exec.CommandContext(ctx, ffPath, "-y", "-i", mp3Path, "-af", "highpass=f=200,lowpass=f=3400,aresample=8000:resampler=soxr", "-ac", "1", "-f", "s16le", rawPath)
 if ffOut, err := ffCmd.CombinedOutput(); err == nil {
